@@ -1,6 +1,8 @@
 # Weatherify
 
-Weatherify creates Spotify recommendation playlists from the signals around you. It combines live weather, time of day, listening taste, moods, activities, genres, and Spotify audio-feature targets into playlists that can be reviewed and exported to Spotify.
+**Your moment, turned into a soundtrack.**
+
+Stop endlessly scrolling for the right vibe. Weatherify turns the world around you into a personalized Spotify playlist in seconds—blending live local weather, time of day, your personal listening taste, moods, activities, and finely tuned Spotify audio features (energy, valence, tempo, acousticness, and more). Review every track, preview or queue songs on Spotify, customize your playlist cover art, and export straight to your library with one click.
 
 ## Features
 

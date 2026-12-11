@@ -1,6 +1,12 @@
 import Cookies from "js-cookie";
 import axiosConfig from "@/config/axiosConfig";
-import { redirect } from "next/navigation";
+import { SPOTIFY_SCOPE_COOKIE } from "./spotifyScopes";
+
+const redirectToSignIn = () => {
+  if (typeof window !== "undefined") {
+    window.location.href = "/signin";
+  }
+};
 
 const getAccessToken = async (isTokenExpired = false): Promise<string | undefined> => {
   console.log("token status:", isTokenExpired);
@@ -22,13 +28,15 @@ const getAccessToken = async (isTokenExpired = false): Promise<string | undefine
       console.log(response.data);
     } else {
       console.log("Refresh token not found, redirecting to /signin");
-      redirect("/signin");
+      redirectToSignIn();
     }
   } catch (error: any) {
     if (error?.response && error.response.status === 400) {
       console.log("Refresh token revoked, redirecting to /signin");
+      Cookies.remove("access_token");
       Cookies.remove("refresh_token");
-      redirect("/signin");
+      Cookies.remove(SPOTIFY_SCOPE_COOKIE);
+      redirectToSignIn();
     }
     console.log("Error", error);
   }

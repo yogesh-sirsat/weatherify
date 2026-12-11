@@ -21,6 +21,7 @@ import { WeatherStatus } from "@/types/weather";
 import { AudioFeatures, CustomAudioFeatures, PlaylistSettings, RecommendationPriority, SpotifyTrack } from "@/types/spotify";
 import CustomRecommendations from "@/components/CustomRecommendations";
 import MoodActivityRecommendations from "@/components/MoodActivityRecommendations";
+import { SPOTIFY_SCOPE_COOKIE, hasAllRequiredScopes } from "@/utils/spotifyScopes";
 
 interface User {
   id: string;
@@ -28,23 +29,46 @@ interface User {
   images: Array<{ url: string }>;
 }
 
+const MAX_SPOTIFY_COVER_BASE64_BYTES = 250 * 1024;
+const COVER_DIMENSION_STEPS = [640, 480, 360, 300];
+const COVER_QUALITY_STEPS = [0.85, 0.72, 0.58, 0.44, 0.3];
+
 const coverFileToJpegBase64 = (file: File): Promise<string> => new Promise((resolve, reject) => {
   const image = new window.Image();
   const objectUrl = URL.createObjectURL(file);
   image.onload = () => {
-    const scale = Math.min(1, 640 / Math.max(image.width, image.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(image.width * scale));
-    canvas.height = Math.max(1, Math.round(image.height * scale));
-    canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob((blob) => {
+    try {
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        URL.revokeObjectURL(objectUrl);
+        return reject(new Error("Could not initialize image processor"));
+      }
+
+      for (const maxDim of COVER_DIMENSION_STEPS) {
+        const scale = Math.min(1, maxDim / Math.max(image.width, image.height));
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+        for (const quality of COVER_QUALITY_STEPS) {
+          const dataUrl = canvas.toDataURL("image/jpeg", quality);
+          const base64 = dataUrl.split(",")[1] || "";
+          if (base64 && base64.length <= MAX_SPOTIFY_COVER_BASE64_BYTES) {
+            URL.revokeObjectURL(objectUrl);
+            return resolve(base64);
+          }
+        }
+      }
+
       URL.revokeObjectURL(objectUrl);
-      if (!blob) return reject(new Error("Could not prepare cover image"));
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(",")[1]);
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    }, "image/jpeg", 0.8);
+      reject(new Error("Cover image exceeds Spotify's 256 KB limit even after compression"));
+    } catch (err) {
+      URL.revokeObjectURL(objectUrl);
+      reject(err instanceof Error ? err : new Error("Could not process cover image"));
+    }
   };
   image.onerror = () => {
     URL.revokeObjectURL(objectUrl);
@@ -53,11 +77,45 @@ const coverFileToJpegBase64 = (file: File): Promise<string> => new Promise((reso
   image.src = objectUrl;
 });
 
+const uploadPlaylistCover = async (playlistId: string, imageData: string, accessToken: string): Promise<void> => {
+  const sendUpload = (token: string) =>
+    fetch(`https://api.spotify.com/v1/playlists/${playlistId}/images`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "image/jpeg",
+      },
+      body: imageData,
+    });
+
+  let res = await sendUpload(accessToken);
+  if (res.status === 401) {
+    const refreshedToken = await getAccessToken(true);
+    if (refreshedToken) {
+      res = await sendUpload(refreshedToken);
+    }
+  }
+
+  if (!res.ok) {
+    let reason = `HTTP ${res.status}`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.error?.message) reason = errBody.error.message;
+    } catch {
+      // Ignore non-JSON error body
+    }
+    const error = new Error(reason) as Error & { status?: number };
+    error.status = res.status;
+    throw error;
+  }
+};
+
 const Home: FC = () => {
   const [error, setError] = useState<string>("");
   const [success, setSuccess] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isCreatingPlaylist, setIsCreatingPlaylist] = useState(false);
   const [isRecommendations, setIsRecommendations] = useState(false);
   const [selectedGenres, setSelectedGenres] = useState<Set<string>>(new Set());
   const [weatherStatus, setWeatherStatus] = useState<WeatherStatus | null>(null);
@@ -82,6 +140,10 @@ const Home: FC = () => {
   useEffect(() => {
     if (!Cookies.get("refresh_token")) {
       router.push("/signin");
+      return;
+    }
+    if (!hasAllRequiredScopes(Cookies.get(SPOTIFY_SCOPE_COOKIE))) {
+      router.push("/signin?reauth=1");
       return;
     }
     themeChange(false);
@@ -119,7 +181,8 @@ const Home: FC = () => {
     if (isProcessing || !user_id || (!weatherStatus && !customFeatures)) return;
     setIsProcessing(true);
     try {
-      const access_token = await getAccessToken();
+      let access_token = await getAccessToken();
+      if (!access_token) return;
       const audio_features = customFeatures || await getAudioFeatures(
         weatherStatus?.time_period || "Midday",
         weatherStatus?.main || "Clear Sky",
@@ -157,8 +220,8 @@ const Home: FC = () => {
         if (topArtists && topArtists.trim().length > 0) {
           params.seed_artists = topArtists.split(",").slice(0, 5).join(",");
         } else {
-          // Weather-appropriate fallback seed genres if user has no top artists or selected genres
-          const w = (weatherStatus.main || "").toLowerCase();
+          // Weather-appropriate fallback seed genres if user has no top/followed/recent artists or selected genres
+          const w = (weatherStatus?.main || "").toLowerCase();
           if (w.includes("rain") || w.includes("drizzle")) {
             params.seed_genres = "chill,acoustic,indie";
           } else if (w.includes("snow") || w.includes("mist") || w.includes("fog")) {
@@ -171,12 +234,25 @@ const Home: FC = () => {
         }
       }
 
-      const config = {
-        headers: { Authorization: "Bearer " + access_token },
-        params,
-      };
-      
-      const response = await axiosSpotify.get("recommendations", config);
+      let response;
+      try {
+        response = await axiosSpotify.get("recommendations", {
+          headers: { Authorization: "Bearer " + access_token },
+          params,
+        });
+      } catch (reqErr: any) {
+        if (reqErr?.response?.status === 401) {
+          const refreshed = await getAccessToken(true);
+          if (!refreshed) throw reqErr;
+          access_token = refreshed;
+          response = await axiosSpotify.get("recommendations", {
+            headers: { Authorization: "Bearer " + access_token },
+            params,
+          });
+        } else {
+          throw reqErr;
+        }
+      }
       const currentIds = new Set(recommendations.map((track) => track.id));
       const newTracks = (response.data.tracks || []).filter(
         (track: SpotifyTrack) => !append || (!currentIds.has(track.id) && !excludedTrackIds.has(track.id))
@@ -198,70 +274,116 @@ const Home: FC = () => {
     }
   };
 
-  const createPlaylist = async (settings: PlaylistSettings) => {
-    if (!user_id) return;
+  const createPlaylist = async (settings: PlaylistSettings): Promise<boolean> => {
+    if (!user_id || isCreatingPlaylist) return false;
+    setIsCreatingPlaylist(true);
     try {
-      const access_token = await getAccessToken();
+      let access_token = await getAccessToken();
+      if (!access_token) return false;
+
       const uris = recommendations.map((track) => track.uri);
-      const config = {
-        headers: { Authorization: "Bearer " + access_token },
+      const runWithRefresh = async <T,>(requestFn: (token: string) => Promise<T>): Promise<T> => {
+        try {
+          return await requestFn(access_token as string);
+        } catch (err: any) {
+          if (err?.response?.status === 401) {
+            const refreshed = await getAccessToken(true);
+            if (refreshed) {
+              access_token = refreshed;
+              return await requestFn(refreshed);
+            }
+          }
+          throw err;
+        }
       };
-      
+
+      const playlistPayload = {
+        name: settings.name,
+        description: settings.description,
+        public: settings.isPublic,
+      };
+
       // Use modern POST me/playlists with fallback to legacy users/{user_id}/playlists
       let response;
       try {
-        response = await axiosSpotify.post("me/playlists", {
-          name: settings.name,
-          description: settings.description,
-          public: settings.isPublic,
-        }, config);
-      } catch {
-        response = await axiosSpotify.post(
-          `users/${user_id}/playlists`,
-          { name: settings.name, description: settings.description, public: settings.isPublic },
-          config
+        response = await runWithRefresh((token) =>
+          axiosSpotify.post("me/playlists", playlistPayload, {
+            headers: { Authorization: "Bearer " + token },
+          })
+        );
+      } catch (createErr: any) {
+        if (createErr?.response?.status === 401 || createErr?.response?.status === 403) {
+          throw createErr;
+        }
+        response = await runWithRefresh((token) =>
+          axiosSpotify.post(`users/${user_id}/playlists`, playlistPayload, {
+            headers: { Authorization: "Bearer " + token },
+          })
+        );
+      }
+
+      const playlistId = response.data.id;
+
+      // Use modern POST playlists/{id}/items with fallback to legacy tracks
+      try {
+        await runWithRefresh((token) =>
+          axiosSpotify.post(`playlists/${playlistId}/items`, { uris }, {
+            headers: { Authorization: "Bearer " + token },
+          })
+        );
+      } catch (addErr: any) {
+        if (addErr?.response?.status === 401 || addErr?.response?.status === 403) {
+          throw addErr;
+        }
+        await runWithRefresh((token) =>
+          axiosSpotify.post(`playlists/${playlistId}/tracks`, { uris }, {
+            headers: { Authorization: "Bearer " + token },
+          })
         );
       }
 
       if (settings.coverFile) {
         try {
           const imageData = await coverFileToJpegBase64(settings.coverFile);
-          await axiosSpotify.put(`playlists/${response.data.id}/images`, imageData, {
-            headers: { Authorization: "Bearer " + access_token, "Content-Type": "image/jpeg" },
-          });
-        } catch (coverError) {
+          await uploadPlaylistCover(playlistId, imageData, access_token);
+        } catch (coverError: any) {
           console.error("Playlist created, but cover upload failed:", coverError);
-          manageAlerts(setError, "Playlist created, but Spotify could not upload the cover image.");
+          if (coverError?.status === 403) {
+            manageAlerts(
+              setError,
+              "Playlist created, but Spotify denied cover upload (missing ugc-image-upload scope). Disconnect and reconnect Spotify.",
+              8000
+            );
+          } else {
+            manageAlerts(
+              setError,
+              `Playlist created, but Spotify could not upload the cover image (${coverError?.message || "upload failed"}).`,
+              8000
+            );
+          }
         }
-      }
-
-      // Use modern POST playlists/{id}/items with fallback to legacy tracks
-      try {
-        await axiosSpotify.post(
-          `playlists/${response.data.id}/items`,
-          { uris },
-          config
-        );
-      } catch {
-        await axiosSpotify.post(
-          `playlists/${response.data.id}/tracks`,
-          { uris },
-          config
-        );
       }
 
       setIsRecommendations(false);
       setRecommendations([]);
       setExcludedTrackIds(new Set());
       setRecommendationContext(null);
-      
+
       const spotify_link = response.data.external_urls.spotify;
       const success_msg = `<h4>Playlist created successfully!</h4> <a class="link" rel="noopener noreferrer" target="_blank" href="${spotify_link}">PLAY ON SPOTIFY</a>`;
-      
+
       manageAlerts(setSuccess, success_msg, 10000);
-    } catch (err) {
+      return true;
+    } catch (err: any) {
       console.error("Error creating playlist:", err);
-      manageAlerts(setError, "Error creating spotify playlist, please try again");
+      if (err?.response?.status === 403) {
+        manageAlerts(setError, "Spotify denied playlist creation due to missing permissions. Please disconnect and reconnect Spotify.", 8000);
+      } else {
+        manageAlerts(setError, "Error creating spotify playlist, please try again");
+      }
+      return false;
+    } finally {
+      setIsCreatingPlaylist(false);
     }
   };
 
@@ -283,13 +405,14 @@ const Home: FC = () => {
         addMoreTracks={(count) => recommendationContext && fetchRecommendations(true, recommendationContext.features, recommendationContext.discoverNewMusic, trackCount, count)}
         createPlaylist={createPlaylist}
         isProcessing={isProcessing}
+        isCreatingPlaylist={isCreatingPlaylist}
         theme={theme}
         playlistSettings={playlistSettings}
       />
 
-      <div className="flex justify-center">
-        {error && <Alert type="error" message={error} relativeClasses="bg-error alert-error fixed mt-20 xl:mt-10 mx-4" />}
-        {success && <Alert type="success" message={success} relativeClasses="bg-success alert-success fixed mt-20 xl:mt-10 mx-4" />}
+      <div className="fixed top-20 xl:top-10 inset-x-0 z-30 flex flex-col items-center gap-2 px-4 pointer-events-none">
+        {error && <Alert type="error" message={error} relativeClasses="bg-error alert-error pointer-events-auto shadow-lg max-w-xl" />}
+        {success && <Alert type="success" message={success} relativeClasses="bg-success alert-success pointer-events-auto shadow-lg max-w-xl" />}
       </div>
 
       <section className="relative md:flex md:flex-row md:gap-1">

@@ -9,14 +9,40 @@ import Cookies from "js-cookie";
 import LoadingScreen from "@/components/LoadingScreen";
 import manageAlerts from "@/utils/manageAlerts";
 import StitchLanding from "@/components/StitchLanding";
+import {
+  SPOTIFY_REQUEST_SCOPE,
+  SPOTIFY_SCOPE_COOKIE,
+  hasAllRequiredScopes,
+  isSecureCookieEnabled,
+} from "@/utils/spotifyScopes";
 
 const SignIn: FC = () => {
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
   const router = useRouter();
 
-  const clientId = process.env.NEXT_PUBLIC_SPOTIFY_CLIENT_ID || "";
+  const envClientId = (process.env.NEXT_PUBLIC_SPOTIFY_CLIENT_ID || "").trim();
+  const [resolvedClientId, setResolvedClientId] = useState(envClientId);
+
+  const resolveClientId = async (): Promise<string> => {
+    if (resolvedClientId) return resolvedClientId;
+    try {
+      const res = await fetch("/api/spotify_config", { cache: "no-store" });
+      if (res.ok) {
+        const data = (await res.json()) as { clientId?: string };
+        const id = (data?.clientId || "").trim();
+        if (id) {
+          setResolvedClientId(id);
+          return id;
+        }
+      }
+    } catch {
+      // Handled below by returning empty string
+    }
+    return "";
+  };
   const rawBaseUrl = (
     typeof window !== "undefined"
       ? window.location.origin
@@ -27,8 +53,8 @@ const SignIn: FC = () => {
     match.replace("localhost", "127.0.0.1")
   );
   const redirectUri = `${baseUrl}/signin`;
-  const requestScope =
-    "playlist-modify-private playlist-modify-public user-read-recently-played user-top-read";
+  const requestScope = SPOTIFY_REQUEST_SCOPE;
+  const secureCookie = isSecureCookieEnabled();
 
   const generateRandomString = (length: number): string => {
     let string = "";
@@ -62,7 +88,7 @@ const SignIn: FC = () => {
         id: data.id,
         name: data.display_name,
         image64: data.images?.[0]?.url,
-        image300: data.images?.[1]?.url,
+        image300: data.images?.[1]?.url || data.images?.[0]?.url,
         spotify: data.external_urls?.spotify,
         api: data.href,
         refresh_token: refresh_token,
@@ -72,7 +98,7 @@ const SignIn: FC = () => {
         id: data.id,
         name: data.display_name,
         image64: data.images?.[0]?.url,
-        image300: data.images?.[1]?.url,
+        image300: data.images?.[1]?.url || data.images?.[0]?.url,
         spotify: data.external_urls?.spotify,
         api: data.href,
         refresh_token: refresh_token,
@@ -97,7 +123,7 @@ const SignIn: FC = () => {
       Cookies.set("user_id", response.data.id, {
         expires: 365,
         sameSite: "strict",
-        secure: Boolean(process.env.NEXT_PUBLIC_SECURE_COOKIE),
+        secure: secureCookie,
       });
       await saveUserProfile(response.data, refresh_token);
     } catch (err) {
@@ -109,7 +135,8 @@ const SignIn: FC = () => {
   const manageTokens = async (
     access_token: string,
     refresh_token: string,
-    expires_in: number
+    expires_in: number,
+    scope?: string
   ): Promise<void> => {
     // Setting access token expiry time 6 minutes before real expiry time
     const access_token_expires_at = new Date(
@@ -118,12 +145,17 @@ const SignIn: FC = () => {
     Cookies.set("access_token", access_token, {
       expires: access_token_expires_at,
       sameSite: "strict",
-      secure: Boolean(process.env.NEXT_PUBLIC_SECURE_COOKIE),
+      secure: secureCookie,
     });
     Cookies.set("refresh_token", refresh_token, {
       expires: 180,
       sameSite: "strict",
-      secure: Boolean(process.env.NEXT_PUBLIC_SECURE_COOKIE),
+      secure: secureCookie,
+    });
+    Cookies.set(SPOTIFY_SCOPE_COOKIE, scope || requestScope, {
+      expires: 180,
+      sameSite: "strict",
+      secure: secureCookie,
     });
 
     await getUserProfile(access_token, refresh_token);
@@ -137,6 +169,16 @@ const SignIn: FC = () => {
       if (!codeVerifier) {
         console.error("Code verifier not found in localStorage");
         manageAlerts(setError, "Authorization session expired, please sign in again");
+        return false;
+      }
+
+      const clientId = await resolveClientId();
+      if (!clientId) {
+        manageAlerts(
+          setError,
+          "Spotify Client ID is not configured. Set NEXT_PUBLIC_SPOTIFY_CLIENT_ID in .env.local and restart the app.",
+          8000
+        );
         return false;
       }
 
@@ -161,8 +203,8 @@ const SignIn: FC = () => {
       if (response.status === 200 && response.data?.access_token) {
         const { access_token, refresh_token, expires_in, scope } =
           response.data;
-        await manageTokens(access_token, refresh_token, expires_in);
-        if (requestScope !== scope) {
+        await manageTokens(access_token, refresh_token, expires_in, scope);
+        if (!hasAllRequiredScopes(scope)) {
           console.warn("Scope mismatch:", { expected: requestScope, received: scope });
         }
         return true;
@@ -179,30 +221,51 @@ const SignIn: FC = () => {
     }
   };
 
-  const handleGetStarted = () => {
-    if (Cookies.get("refresh_token")) {
+  const handleGetStarted = async () => {
+    const existingRefreshToken = Cookies.get("refresh_token");
+    const existingScope = Cookies.get(SPOTIFY_SCOPE_COOKIE);
+    const needsScopeUpgrade = Boolean(existingRefreshToken && !hasAllRequiredScopes(existingScope));
+
+    if (existingRefreshToken && !needsScopeUpgrade) {
       return router.push("/");
     }
+
+    const clientId = await resolveClientId();
+    if (!clientId) {
+      manageAlerts(
+        setError,
+        "Spotify Client ID is not configured. Set NEXT_PUBLIC_SPOTIFY_CLIENT_ID in .env.local and restart the app.",
+        8000
+      );
+      return;
+    }
+
+    if (needsScopeUpgrade) {
+      Cookies.remove("access_token");
+      Cookies.remove("refresh_token");
+      Cookies.remove(SPOTIFY_SCOPE_COOKIE);
+    }
+
     const codeVerifier = generateRandomString(128);
 
-    generateCodeChallenge(codeVerifier).then((codeChallenge) => {
-      const state = generateRandomString(16);
+    const codeChallenge = await generateCodeChallenge(codeVerifier);
+    const state = generateRandomString(16);
 
-      localStorage.setItem("code_state", state);
-      localStorage.setItem("code_verifier", codeVerifier);
+    localStorage.setItem("code_state", state);
+    localStorage.setItem("code_verifier", codeVerifier);
 
-      const args = new URLSearchParams({
-        response_type: "code",
-        client_id: clientId,
-        scope: requestScope,
-        redirect_uri: redirectUri,
-        state: state,
-        code_challenge_method: "S256",
-        code_challenge: codeChallenge,
-      });
-
-      window.location.href = "https://accounts.spotify.com/authorize?" + args.toString();
+    const args = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      scope: requestScope,
+      redirect_uri: redirectUri,
+      state: state,
+      code_challenge_method: "S256",
+      code_challenge: codeChallenge,
+      ...(needsScopeUpgrade ? { show_dialog: "true" } : {}),
     });
+
+    window.location.href = "https://accounts.spotify.com/authorize?" + args.toString();
   };
 
   const manageSpotifyCallback = async (
@@ -261,6 +324,9 @@ const SignIn: FC = () => {
     }
 
     const search_params = new URLSearchParams(window.location.search);
+    if (search_params.get("reauth") === "1") {
+      setNotice("Spotify permissions have been updated. Please reconnect your Spotify account to enable cover image uploads and playback features.");
+    }
     if (search_params.has("code") && search_params.has("state")) {
       if (hasHandledCallback.current) return;
       hasHandledCallback.current = true;
@@ -271,6 +337,13 @@ const SignIn: FC = () => {
   return (
     <>
       {loading ? <LoadingScreen /> : null}
+      {notice && !error ? (
+        <div className="fixed top-24 inset-x-0 mx-auto max-w-lg z-50 p-4">
+          <div className="bg-info text-info-content flex flex-row gap-2 rounded-2xl p-4 shadow-xl items-center">
+            <span className="font-medium text-sm">{notice}</span>
+          </div>
+        </div>
+      ) : null}
       {error ? (
         <div className="fixed top-24 inset-x-0 mx-auto max-w-lg z-50 p-4">
           <div className="bg-error text-error-content flex flex-row gap-2 rounded-2xl p-4 shadow-xl items-center">

@@ -22,6 +22,10 @@ const UsersTopArtists: FC<UsersTopArtistsProps> = ({
 
   useEffect(() => {
     const fetchUsersTopArtists = async () => {
+      if (!user_id) {
+        setIsLoading(false);
+        return;
+      }
       try {
         const access_token = await getAccessToken();
         const data = await getUsersTopArtists(user_id, access_token);

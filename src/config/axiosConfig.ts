@@ -1,16 +1,18 @@
 import axios, { AxiosInstance } from "axios";
 
+const apiBaseUrl = (process.env.NEXT_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+
 const instance: AxiosInstance = axios.create({
-  baseURL: `${process.env.NEXT_PUBLIC_BASE_URL}/api/`,
+  baseURL: `${apiBaseUrl}/api/`,
   headers: {
-    "Content-type": "application/json",
+    "Content-Type": "application/json",
   },
 });
 
 const axiosSpotify: AxiosInstance = axios.create({
   baseURL: "https://api.spotify.com/v1/",
   headers: {
-    "Content-type": "application/json",
+    "Content-Type": "application/json",
   },
 });
 

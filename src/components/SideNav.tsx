@@ -2,6 +2,7 @@ import React, { FC, useEffect, useRef } from "react";
 import Image from "next/image";
 import Cookies from "js-cookie";
 import { UserProfile } from "@/types/spotify";
+import { SPOTIFY_SCOPE_COOKIE } from "@/utils/spotifyScopes";
 
 interface SideNavProps {
   setTheme: (theme: string) => void;
@@ -54,6 +55,7 @@ const SideNav: FC<SideNavProps> = ({
     Cookies.remove("user_id");
     Cookies.remove("access_token");
     Cookies.remove("refresh_token");
+    Cookies.remove(SPOTIFY_SCOPE_COOKIE);
     window.location.href = "/signin";
   };
 
