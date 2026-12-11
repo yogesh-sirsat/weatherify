@@ -79,7 +79,3 @@ npm run build
 ## Technology
 
 Next.js, React, TypeScript, Spotify Web API, OpenWeatherMap, Tailwind CSS, DaisyUI, MongoDB, Docker, AWS EC2/ECR, and Nginx.
-
-## Screenshots
-
-[Screenshots](https://1drv.ms/f/s!AljPuC-a7vuNqgoBUHdOIqGvCTNM?e=yxprZO)
